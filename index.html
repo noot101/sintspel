@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#641c2c">
+  <title>Het Grote Pakjesspel</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="cards.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <div class="spice-trail" aria-hidden="true"><span>🍪</span><span>✦</span><span>🍪</span><span>⭐</span><span>🍪</span><span>✦</span><span>🍪</span><span>🔔</span></div>
+  <header class="topbar">
+    <div class="brand"><span class="brand-icon" aria-hidden="true">🎁</span><span><span class="eyebrow">Een gezellige pakjesavond</span><h1>Het Grote Pakjesspel</h1></span></div>
+    <div class="header-actions"><button id="cardbank-open" class="button subtle" type="button">Kaarten beoordelen / beheren</button><button id="reset" class="button subtle hidden" type="button">Nieuw spel</button></div>
+  </header>
+  <main id="app"></main>
+  <div id="storage-warning" class="storage-warning hidden" role="alert"></div>
+  <footer>Gemaakt voor samen aan tafel <span aria-hidden="true">✦</span> Alles blijft op dit apparaat</footer>
+</body>
+</html>
