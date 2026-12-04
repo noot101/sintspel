@@ -41,7 +41,18 @@ const CARDS = {
     ["Bij welke sport hoort een birdie?", "Golf."],
     ["Welke maand komt na september?", "Oktober."],
     ["Wat is het snelste landdier?", "De cheeta."],
-    ["Wie schreef The Hobbit?", "J.R.R. Tolkien."]
+    ["Wie schreef The Hobbit?", "J.R.R. Tolkien."],
+    ["Welke kleur krijg je door rood en groen licht met elkaar te mengen?", "Geel."],
+    ["Hoe heet het fictieve continent waar het grootste deel van Game of Thrones zich afspeelt?", "Westeros."],
+    ["Welke programmeertaal deelt haar naam met een wurgslang?", "Python."],
+    ["Hoe heet het ruimtevaartuig waarin astronauten langdurig rond de aarde leven en werken?", "Het internationale ruimtestation ISS."],
+    ["Welk muziekinstrument heeft doorgaans 88 toetsen?", "Een piano."],
+    ["Wat is de hoofdstad van Canada?", "Ottawa."],
+    ["Welk gas nemen planten bij fotosynthese op uit de lucht?", "Koolstofdioxide (CO₂)."],
+    ["Welke Nederlandse schilder maakte De Nachtwacht?", "Rembrandt van Rijn."],
+    ["Hoe heet het getal dat de verhouding tussen de omtrek en de diameter van een cirkel aangeeft?", "Pi."],
+    ["Welke spelcomputer van Nintendo uit 2017 kan zowel draagbaar als aangesloten op een televisie worden gebruikt?", "De Nintendo Switch."],
+    ["Wat betekent de afkorting QR in QR-code?", "Quick Response."]
   ],
   opdracht: [
     ["Neurie een bekend Sinterklaasliedje. De anderen raden welk liedje het is."],

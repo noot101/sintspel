@@ -2,8 +2,16 @@
 
 const STORAGE_KEY = "sintspel-v1";
 const CARD_BANK_STORAGE_KEY = "sintspel-cardbank-v1";
+const PIN_STORAGE_KEY = "sintspel-pin-v1";
+const CARD_CATALOG_VERSION = 2;
+const RETIRED_CARDS = new Set([
+  "raadsel:9", "quiz:6",
+  ...[24, 0, 3, 4, 8, 11, 14, 12, 15, 19, 21, 23].map(index => `opdracht:${index}`)
+]);
+const NEW_QUIZ_CARDS = Array.from({ length: 11 }, (_, i) => `quiz:${20 + i}`);
 const app = document.getElementById("app");
 const resetButton = document.getElementById("reset");
+const compactResetButton = document.getElementById("compact-reset");
 const warning = document.getElementById("storage-warning");
 const ICONS = [
   ["amerigo", "Amerigo, het paard"], ["mitre", "Mijter"], ["chocolate-s", "Chocoladeletter S"],
@@ -16,6 +24,14 @@ const SPIN_DURATION = 3600;
 const FOCUS_DWELL = 1000;
 const WHEEL_SHRINK_DURATION = 350;
 const CARD_TYPES = ["raadsel", "quiz", "opdracht"];
+const BOARD_SIZE = 49;
+const BOARD_ICONS = ["mitre", "gift", "shoe", "pepernoot", "feather"];
+const BOARD_SPECIALS = { 7: "extra", 16: "back", 25: "skip", 34: "extra", 41: "back", 46: "skip" };
+const BOARD_STEP_MS = 220;
+const BOARD_ROLL_MS = 1400;
+const BOARD_RESULT_MS = 1000;
+const BOARD_LANDING_MS = 1000;
+const BOARD_BUSY_STAGES = ["board-rolling", "board-result", "moving", "board-landing"];
 const LEGACY_ICONS = {
   "🐴": "amerigo", "🎁": "gift", "🧦": "shoe", "🍪": "pepernoot",
   "🎩": "mitre", "🏠": "chimney", "⭐": "chocolate-s", "🔔": "bell",
@@ -27,6 +43,145 @@ let cardBankError = "";
 let cardBank = { version: 1, overrides: {}, deleted: [], custom: [] };
 let setupDraft = null;
 let spinTimer = null;
+let boardTimer = null;
+let boardCoordinateCache = null;
+let managementUnlocked = false;
+let pinRequest = 0;
+let pinPurpose = "manage";
+let newGameAuthorized = false;
+let compactView = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
+document.body.classList.toggle("compact-view", compactView);
+
+document.querySelectorAll("[data-view-toggle]").forEach(button => button.addEventListener("click", () => {
+  compactView = !compactView;
+  document.body.classList.toggle("compact-view", compactView);
+}));
+
+function pinDialog() {
+  return document.getElementById("pin-dialog");
+}
+
+function readPinRecord() {
+  const raw = localStorage.getItem(PIN_STORAGE_KEY);
+  if (!raw) return null;
+  const record = JSON.parse(raw);
+  if (record.version !== 1 || !/^[0-9a-f]{32}$/.test(record.salt) ||
+      !/^[0-9a-f]{64}$/.test(record.hash)) throw new Error("Invalid PIN record");
+  return record;
+}
+
+async function pinHash(pin, saltHex) {
+  const salt = new Uint8Array(saltHex.match(/../g).map(byte => parseInt(byte, 16)));
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(pin), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt, iterations: 210000, hash: "SHA-256" }, key, 256);
+  return Array.from(new Uint8Array(bits), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function openPinDialog(purpose = "manage") {
+  pinPurpose = purpose;
+  const dialog = pinDialog();
+  const form = document.getElementById("pin-form");
+  const error = document.getElementById("pin-error");
+  form.reset();
+  error.textContent = "";
+  let record;
+  try {
+    record = readPinRecord();
+  } catch {
+    error.textContent = "De opgeslagen pincode kan niet worden gelezen. Gebruik ‘Pincode vergeten?’ om alleen de pincode te herstellen.";
+    record = {};
+  }
+  const creating = !record;
+  document.getElementById("pin-title").textContent = creating ? "Stel een pincode in" :
+    purpose === "manage" ? "Kaartbeheer ontgrendelen" : "Pincode voor nieuw spel";
+  document.getElementById("pin-description").textContent = creating ?
+    "Kies en bevestig een pincode voor nieuwe spellen en kaartbeheer op dit apparaat." :
+    purpose === "manage" ? "Vul de pincode voor kaartbeheer in." : "Vul de pincode in om een nieuw spel te starten.";
+  document.getElementById("pin-confirm-field").classList.toggle("hidden", !creating);
+  document.getElementById("pin-confirm").required = creating;
+  document.getElementById("pin-reset").classList.toggle("hidden", creating);
+  if (!globalThis.crypto?.subtle || !globalThis.crypto?.getRandomValues) {
+    error.textContent = "Pincodebeveiliging is niet beschikbaar. Open de app via HTTPS of localhost in een recente browser.";
+  }
+  pinRequest++;
+  dialog.showModal();
+  document.getElementById("pin-input").focus();
+}
+
+document.getElementById("pin-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const dialog = pinDialog();
+  const error = document.getElementById("pin-error");
+  const input = document.getElementById("pin-input");
+  const confirmation = document.getElementById("pin-confirm");
+  const submit = event.currentTarget.querySelector('[type="submit"]');
+  const request = pinRequest;
+  if (!globalThis.crypto?.subtle || !globalThis.crypto?.getRandomValues) {
+    error.textContent = "Pincodebeveiliging is niet beschikbaar. Open de app via HTTPS of localhost in een recente browser.";
+    return;
+  }
+  if (!/^[0-9]{4,8}$/.test(input.value)) {
+    error.textContent = "Gebruik 4 tot 8 cijfers.";
+    return;
+  }
+  submit.disabled = true;
+  try {
+    const record = readPinRecord();
+    if (!record && input.value !== confirmation.value) {
+      error.textContent = "De pincodes zijn niet gelijk.";
+      return;
+    }
+    const salt = record?.salt || Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+    const hash = await pinHash(input.value, salt);
+    if (!dialog.open || request !== pinRequest) return;
+    if (record && hash !== record.hash) {
+      error.textContent = "De pincode is niet juist.";
+      input.value = "";
+      input.focus();
+      return;
+    }
+    if (!record) localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify({ version: 1, salt, hash }));
+    const purpose = pinPurpose;
+    dialog.close();
+    if (purpose === "manage") {
+      managementUnlocked = true;
+      const bank = document.getElementById("cardbank-dialog");
+      bank.querySelectorAll(".review-reveal[open]").forEach(details => { details.open = false; });
+      bank.showModal();
+    } else if (purpose === "reset") {
+      finishReset();
+    } else if (purpose === "start") {
+      newGameAuthorized = true;
+      document.getElementById("setup")?.requestSubmit();
+    }
+  } catch {
+    error.textContent = "De pincode kon niet worden gecontroleerd of opgeslagen. Controleer de browseropslag en gebruik HTTPS of localhost.";
+  } finally {
+    submit.disabled = false;
+  }
+});
+pinDialog().addEventListener("close", () => {
+  pinRequest++;
+  document.getElementById("pin-form").reset();
+});
+document.getElementById("pin-cancel").addEventListener("click", () => pinDialog().close());
+document.getElementById("pin-reset").addEventListener("click", () => {
+  if (!confirm("Pincode vergeten? Alleen de lokale pincode wordt verwijderd. De spelstand en kaartwijzigingen blijven behouden. Iedereen met toegang tot dit apparaat kan dit doen.")) return;
+  try {
+    localStorage.removeItem(PIN_STORAGE_KEY);
+    pinRequest++;
+    document.getElementById("pin-form").reset();
+    document.getElementById("pin-title").textContent = "Stel een pincode in";
+    document.getElementById("pin-description").textContent = "Kies en bevestig een pincode voor nieuwe spellen en kaartbeheer op dit apparaat.";
+    document.getElementById("pin-confirm-field").classList.remove("hidden");
+    document.getElementById("pin-confirm").required = true;
+    document.getElementById("pin-reset").classList.add("hidden");
+    document.getElementById("pin-error").textContent = "";
+    document.getElementById("pin-input").focus();
+  } catch {
+    document.getElementById("pin-error").textContent = "De pincode kon niet worden verwijderd. Controleer de browseropslag.";
+  }
+});
 
 function showStorageWarning(message) {
   warning.textContent = message;
@@ -76,6 +231,11 @@ function loadCardBank() {
       deleted: [...new Set(parsed.deleted)],
       custom: parsed.custom
     };
+    const retiredOverrides = Object.keys(cardBank.overrides).filter(id => RETIRED_CARDS.has(id));
+    if (retiredOverrides.length) {
+      retiredOverrides.forEach(id => { delete cardBank.overrides[id]; });
+      saveCardBank();
+    }
   } catch {
     cardBankError = "De opgeslagen kaartbank kon niet worden gelezen. De oorspronkelijke kaarten blijven beschikbaar; wijzigingen kunnen niet veilig worden opgeslagen.";
     showStorageWarning(cardBankError);
@@ -129,7 +289,7 @@ function renderIcon(id, className = "") {
 }
 
 function allCards() {
-  return allKnownCards().filter(id => !cardBank.deleted.includes(id));
+  return allKnownCards().filter(id => !RETIRED_CARDS.has(id) && !cardBank.deleted.includes(id));
 }
 
 function allKnownCards() {
@@ -191,16 +351,17 @@ function cardBankDialog() {
 }
 
 function attachCardBankDialog() {
-  const button = document.getElementById("cardbank-open");
   const dialog = document.getElementById("cardbank-dialog");
-  if (!button || !dialog) return;
-  button.onclick = () => {
-    dialog.querySelectorAll(".review-reveal[open]").forEach(details => { details.open = false; });
-    dialog.showModal();
-  };
+  if (!dialog) return;
+  document.querySelectorAll("[data-open-cardbank]").forEach(button => {
+    button.disabled = state?.stage === "spinning" || BOARD_BUSY_STAGES.includes(state?.stage);
+    button.onclick = () => openPinDialog("manage");
+  });
+  dialog.addEventListener("close", () => { managementUnlocked = false; });
   dialog.querySelector("[data-close-cardbank]").onclick = () => dialog.close();
   dialog.onclick = event => {
     if (event.target === dialog) dialog.close();
+    if (!managementUnlocked || !dialog.open) return;
     const edit = event.target.closest("[data-card-edit]");
     if (edit) openCardEditor(edit.dataset.cardEdit);
     if (event.target.closest("[data-card-add]")) openCardEditor();
@@ -219,6 +380,7 @@ function attachCardBankDialog() {
 
 function openCardEditor(id = "") {
   const dialog = document.getElementById("cardbank-dialog");
+  if (!managementUnlocked || !dialog?.open) return;
   const editor = dialog.querySelector("#card-editor");
   const form = dialog.querySelector("#card-editor-form");
   const typeSelect = form.elements.type;
@@ -275,6 +437,7 @@ function syncGameDeck(previousIds) {
 
 function saveEditedCard(event) {
   event.preventDefault();
+  if (!managementUnlocked || !document.getElementById("cardbank-dialog")?.open) return;
   const form = event.currentTarget;
   const id = form.elements.id.value;
   const type = form.elements.type.value;
@@ -306,6 +469,7 @@ function saveEditedCard(event) {
 }
 
 function deleteCard(id) {
+  if (!managementUnlocked || !document.getElementById("cardbank-dialog")?.open) return;
   const card = cardData(id);
   if (!card || !confirm(`Verwijder deze kaart?\n\n${card.values[0]}\n\nDe kaart wordt niet meer getrokken. Een kaart die nu al openstaat, kan nog worden afgerond.`)) return;
   const previousIds = allCards();
@@ -318,21 +482,44 @@ function deleteCard(id) {
 function refreshCardBankDialog(reopen) {
   const oldDialog = document.getElementById("cardbank-dialog");
   const wasOpen = Boolean(reopen || oldDialog?.open);
+  const unlocked = managementUnlocked;
   if (state) {
     render();
-    if (wasOpen) document.getElementById("cardbank-dialog")?.showModal();
+    if (wasOpen && unlocked) {
+      managementUnlocked = true;
+      document.getElementById("cardbank-dialog")?.showModal();
+    }
     return;
   }
-  oldDialog?.close();
   if (oldDialog) oldDialog.outerHTML = cardBankDialog();
   attachCardBankDialog();
-  if (wasOpen) document.getElementById("cardbank-dialog")?.showModal();
+  if (wasOpen && unlocked) document.getElementById("cardbank-dialog")?.showModal();
 }
 
 function validState(s) {
-  const stages = ["ready", "spinning", "miss", "chance", "luck", "card", "skipped", "number", "finished"];
+  const stages = ["ready", "spinning", "miss", "chance", "luck", "card", "skipped", "number", "finished", ...BOARD_BUSY_STAGES, "board-extra", "board-skip"];
   const cards = new Set(allKnownCards());
-  return s && s.version === 1 && Array.isArray(s.players) && s.players.length >= 2 &&
+  const boardValid = s?.mode !== "board" || (
+    Array.isArray(s.boardPositions) && s.boardPositions.length === s.players?.length &&
+    s.boardPositions.every(p => Number.isInteger(p) && p >= 0 && p < BOARD_SIZE) &&
+    Array.isArray(s.boardSkips) && s.boardSkips.length === s.players.length &&
+    s.boardSkips.every(v => typeof v === "boolean") &&
+    BOARD_ICONS.includes(s.boardGoodIcon) &&
+    (s.boardDice === null || (Array.isArray(s.boardDice) && s.boardDice.length === 2 &&
+      s.boardDice.every(d => Number.isInteger(d) && d >= 1 && d <= 6))) &&
+    (!["moving", "board-rolling", "board-result"].includes(s.stage) || (s.boardMove && ["forward", "back"].includes(s.boardMove.kind) &&
+      Number.isInteger(s.boardMove.remaining) && s.boardMove.remaining >= 0 &&
+      s.boardMove.remaining <= (s.boardMove.kind === "forward" ? 12 : 2) && s.boardDice !== null)) &&
+    (!["board-rolling", "board-result"].includes(s.stage) || (s.boardMove.kind === "forward" &&
+      s.boardMove.remaining === s.boardDice[0] + s.boardDice[1] &&
+      Number.isFinite(s.stage === "board-rolling" ? s.boardRollUntil : s.boardResultUntil))) &&
+    (s.stage !== "board-landing" || (s.boardMove === null && s.boardDice !== null &&
+      Number.isFinite(s.boardLandingUntil) &&
+      boardTile(s.boardPositions[s.order[s.turn]]).icon === s.boardGoodIcon))
+  );
+  return s && s.version === 1 && (s.mode == null || ["wheel", "board"].includes(s.mode)) &&
+    (s.mode === "board" || ![...BOARD_BUSY_STAGES, "board-extra", "board-skip"].includes(s.stage)) && boardValid &&
+    Array.isArray(s.players) && s.players.length >= 2 &&
     s.players.every(p => typeof p === "string" && p.length > 0) &&
     Array.isArray(s.order) && s.order.length === s.players.length &&
     new Set(s.order).size === s.players.length && s.order.every(i => Number.isInteger(i) && i >= 0 && i < s.players.length) &&
@@ -373,7 +560,9 @@ function defaultSeats(playerCount) {
 }
 
 function renderSetup(error = "", values = {}, configured = false) {
+  managementUnlocked = false;
   resetButton.classList.add("hidden");
+  compactResetButton.classList.add("hidden");
   const names = values.players || "";
   const players = names.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
   if (!setupDraft || setupDraft.names !== names) {
@@ -384,12 +573,16 @@ function renderSetup(error = "", values = {}, configured = false) {
       colors: players.map((_, i) => COLORS[i % COLORS.length]),
       seats: defaultSeats(players.length),
       selected: 0,
+      mode: values.mode || "wheel",
+      boardGoodIcon: values.boardGoodIcon || "gift",
       goodIcon: LEGACY_ICONS[values.goodIcon] || values.goodIcon || "gift",
       settings: {
         first: values.first ?? 1,
         last: values.last ?? 40,
         exclude: values.exclude ?? "",
         odds: values.odds ?? 7,
+        mode: values.mode || "wheel",
+        boardGoodIcon: values.boardGoodIcon || "gift",
         goodIcon: LEGACY_ICONS[values.goodIcon] || values.goodIcon || "gift"
       }
     };
@@ -399,18 +592,20 @@ function renderSetup(error = "", values = {}, configured = false) {
     <section class="panel">
       <span class="label card-kicker">Welkom bij pakjesavond</span>
       <h2>Maak het spel klaar</h2>
-      <p class="intro">Draai om de beurt aan het rad. Bij een kanskaart verdien je samen een willekeurig cadeaunummer. Kijk op het echte cadeau voor wie het is.</p>
+      <p class="intro">Speel met het rad of het bord. Bij een kanskaart verdien je samen een willekeurig cadeaunummer. Kijk op het echte cadeau voor wie het is.</p>
       <form id="setup" class="setup-grid">
         <div class="field wide"><label for="players">Wie spelen er mee?</label><small>Iedere speler op een nieuwe regel. Maximaal 14 spelers om iedereen een plek aan de tafel te geven.</small><textarea id="players" required ${configured ? "readonly" : ""} placeholder="Naam speler 1&#10;Naam speler 2">${escapeHtml(names)}</textarea>${setupError}<div class="actions"><button id="prepare-seats" class="button secondary" type="button">${configured ? "Namen wijzigen" : "Kies jullie plekken aan tafel →"}</button></div></div>
         ${configured ? `
+          <div class="field wide"><label for="game-mode">Kies een spelvariant</label><select id="game-mode"><option value="wheel"${setupDraft.mode === "wheel" ? " selected" : ""}>Rad</option><option value="board"${setupDraft.mode === "board" ? " selected" : ""}>Bord met twee dobbelstenen</option></select></div>
           <div class="seat-setup wide"><div><span class="label card-kicker">Rond de tafel</span><h3>Kies een icoon en plek voor iedere speler</h3><p class="hint">Tik op een speler en daarna op een plek aan de rand. Een bezette plek wisselt van speler. Gebruik het gekleurde vakje voor ieders eigen achtergrondkleur.</p></div>
             <div class="seat-setup-layout"><div id="seat-players" class="seat-player-list">${players.map((name, i) => `<div class="seat-player${i === setupDraft.selected ? " selected" : ""}" style="--seat-color:${setupDraft.colors[i]}"><button type="button" class="seat-select" data-player="${i}"><span class="avatar">${renderIcon(setupDraft.icons[i])}</span><span class="seat-player-name">${escapeHtml(name)}</span><span class="seat-position">${setupDraft.seats.indexOf(i) < 0 ? "Kies plek" : `Plek ${setupDraft.seats.indexOf(i) + 1}`}</span></button><select class="player-icon" data-icon-player="${i}" aria-label="Icoon voor ${escapeHtml(name)}">${iconOptions(setupDraft.icons[i])}</select><input class="player-color" data-color-player="${i}" type="color" value="${setupDraft.colors[i]}" aria-label="Achtergrondkleur voor ${escapeHtml(name)}"></div>`).join("")}</div>
               <div id="seat-map" class="seat-map" role="group" aria-label="Zitplaatsen rond de tafel">${renderSetupSeats()}</div>
             </div>
           </div>
-          <div class="field"><label for="good-icon">Welk icoon is raak op het rad?</label><select id="good-icon">${iconOptions(setupDraft.goodIcon)}</select><small>Dit icoon staat op het enige winnende vak. De overige radiconen zijn versiering.</small></div>
+          ${setupDraft.mode === "wheel" ? `<div class="field"><label for="good-icon">Welk icoon is raak op het rad?</label><select id="good-icon">${iconOptions(setupDraft.goodIcon)}</select><small>Dit icoon staat op het enige winnende vak. De overige radiconen zijn versiering.</small></div>` :
+          `<div class="field"><label for="board-good-icon">Welk bordicoon geeft een kaart?</label><select id="board-good-icon">${BOARD_ICONS.map(id => `<option value="${id}"${id === setupDraft.boardGoodIcon ? " selected" : ""}>${escapeHtml(ICONS.find(icon => icon[0] === id)[1])}</option>`).join("")}</select><small>Alleen landen op dit icoon geeft een kaart; passeren telt niet.</small></div>`}
           <div class="field"><label>Cadeaunummers</label><small>Vul het eerste en laatste nummer van de reeks in.</small><div class="range-fields"><div><label for="first">Van</label><input id="first" type="number" step="1" value="${escapeHtml(values.first ?? 1)}" required></div><div><label for="last">Tot en met</label><input id="last" type="number" step="1" value="${escapeHtml(values.last ?? 40)}" required></div></div><label for="exclude">Nummers uitsluiten</label><input id="exclude" value="${escapeHtml(values.exclude || "")}" placeholder="Bijv. 3, 7, 12"><small>Losse nummers, gescheiden door komma's of spaties. De ontvanger hoef je niet in te voeren.</small></div>
-          <div class="field wide"><label for="initial-odds">Kans op een kaart</label><select id="initial-odds">${oddsOptions(Number(values.odds || 7))}</select><small>Je kunt deze kans tijdens het spel aanpassen door rechtsboven op de kans te tikken.</small></div>
+          ${setupDraft.mode === "wheel" ? `<div class="field wide"><label for="initial-odds">Kans op een kaart</label><select id="initial-odds">${oddsOptions(Number(values.odds || 7))}</select><small>Je kunt deze kans tijdens het spel aanpassen door rechtsboven op de kans te tikken.</small></div>` : `<p class="hint wide">Gooi twee dobbelstenen. ↻ extra gooien, −2 twee vakken terug, ⏭ volgende beurt overslaan. Na vak 48 ga je verder bij start.</p>`}
           <div class="wide"><button class="button" type="submit">Start het spel →</button></div>` : ""}
       </form>
     </section>${cardBankDialog()}`;
@@ -449,12 +644,23 @@ function renderSetup(error = "", values = {}, configured = false) {
       }
       renderSetup("", currentSetupValues(), true);
     }));
-    document.getElementById("good-icon").addEventListener("change", event => {
+    document.getElementById("game-mode").addEventListener("change", event => {
+      const current = currentSetupValues();
+      setupDraft.mode = event.target.value;
+      setupDraft.settings.mode = event.target.value;
+      renderSetup("", { ...current, mode: event.target.value }, true);
+    });
+    document.getElementById("good-icon")?.addEventListener("change", event => {
       setupDraft.goodIcon = event.target.value;
       setupDraft.settings.goodIcon = event.target.value;
     });
+    document.getElementById("board-good-icon")?.addEventListener("change", event => {
+      setupDraft.boardGoodIcon = event.target.value;
+      setupDraft.settings.boardGoodIcon = event.target.value;
+    });
     ["first", "last", "exclude", "initial-odds"].forEach(id => {
       const input = document.getElementById(id);
+      if (!input) return;
       const setting = id === "initial-odds" ? "odds" : id;
       ["input", "change"].forEach(type => input.addEventListener(type, () => {
         setupDraft.settings[setting] = input.value;
@@ -473,7 +679,9 @@ function currentSetupValues() {
     last: value("last") ?? settings.last ?? 40,
     exclude: value("exclude") ?? settings.exclude ?? "",
     odds: value("initial-odds") ?? settings.odds ?? 7,
-    goodIcon: value("good-icon") ?? setupDraft?.goodIcon ?? settings.goodIcon ?? "gift"
+    goodIcon: value("good-icon") ?? setupDraft?.goodIcon ?? settings.goodIcon ?? "gift",
+    mode: value("game-mode") ?? setupDraft?.mode ?? "wheel",
+    boardGoodIcon: value("board-good-icon") ?? setupDraft?.boardGoodIcon ?? "gift"
   };
 }
 
@@ -502,8 +710,10 @@ function startGame(event) {
     first: document.getElementById("first").value,
     last: document.getElementById("last").value,
     exclude: document.getElementById("exclude").value,
-    odds: document.getElementById("initial-odds").value,
-    goodIcon: document.getElementById("good-icon").value
+    odds: document.getElementById("initial-odds")?.value ?? setupDraft.settings.odds,
+    goodIcon: document.getElementById("good-icon")?.value ?? setupDraft.goodIcon,
+    mode: document.getElementById("game-mode").value,
+    boardGoodIcon: document.getElementById("board-good-icon")?.value ?? setupDraft.boardGoodIcon
   };
   const players = values.players.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
   const first = Number(values.first), last = Number(values.last);
@@ -520,6 +730,11 @@ function startGame(event) {
   const excludedSet = new Set(excluded);
   const remaining = Array.from({ length: last - first + 1 }, (_, i) => first + i).filter(n => !excludedSet.has(n));
   if (!remaining.length) return renderSetup("Er moet minstens één cadeaunummer overblijven.", values, true);
+  if (!newGameAuthorized) {
+    openPinDialog("start");
+    return;
+  }
+  newGameAuthorized = false;
   state = {
     version: 1, players, order: shuffle(players.map((_, i) => i)), turn: 0, round: 1,
     odds: Number(values.odds), remaining, total: remaining.length, deck: shuffle(allCards()),
@@ -528,7 +743,10 @@ function startGame(event) {
     playerIcons: setupDraft.icons.slice(), playerColors: setupDraft.colors.slice(),
     seats: setupDraft.seats.slice(), goodIcon: setupDraft.goodIcon,
     spinResult: null, spinStartedAt: null, spinFromAngle: null,
-    spinDuration: null, focusUntil: null, retryHistory: []
+    spinDuration: null, focusUntil: null, retryHistory: [], cardCatalogVersion: CARD_CATALOG_VERSION,
+    mode: values.mode,
+    ...(values.mode === "board" ? { boardPositions: players.map(() => 0), boardSkips: players.map(() => false),
+      boardGoodIcon: values.boardGoodIcon, boardDice: null, boardMove: null } : {})
   };
   storageBlocked = false;
   save();
@@ -536,7 +754,7 @@ function startGame(event) {
 }
 
 function nextTurn() {
-  if (state.stage === "spinning") return;
+  if (state.stage === "spinning" || BOARD_BUSY_STAGES.includes(state.stage)) return;
   state.turn++;
   if (state.turn === state.order.length) {
     state.turn = 0;
@@ -553,6 +771,149 @@ function nextTurn() {
   state.attempts = 0;
   state.answerVisible = false;
   state.secretVisible = false;
+  if (state.mode === "board" && state.boardSkips[state.order[state.turn]]) {
+    state.boardSkips[state.order[state.turn]] = false;
+    state.stage = "board-skip";
+  }
+}
+
+function boardTile(position) {
+  if (position === 0) return { kind: "start" };
+  if (BOARD_SPECIALS[position]) return { kind: BOARD_SPECIALS[position] };
+  return { kind: "icon", icon: BOARD_ICONS[(position - 1) % BOARD_ICONS.length] };
+}
+
+function rollDice() {
+  if (state.mode !== "board" || state.stage !== "ready") return;
+  state.boardDice = [Math.floor(Math.random() * 6) + 1, Math.floor(Math.random() * 6) + 1];
+  state.boardMove = { kind: "forward", remaining: state.boardDice[0] + state.boardDice[1] };
+  state.boardRollUntil = Date.now() + (window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 200 : BOARD_ROLL_MS);
+  state.stage = "board-rolling";
+}
+
+function boardStep() {
+  if (!state || state.mode !== "board" || state.stage !== "moving") return;
+  const player = state.order[state.turn];
+  const move = state.boardMove;
+  if (move.remaining > 0) {
+    const direction = move.kind === "forward" ? 1 : -1;
+    state.boardPositions[player] = (state.boardPositions[player] + direction + BOARD_SIZE) % BOARD_SIZE;
+    move.remaining--;
+  }
+  if (move.remaining === 0) {
+    const tile = boardTile(state.boardPositions[player]);
+    if (move.kind === "forward" && tile.kind === "back") {
+      state.boardMove = { kind: "back", remaining: 2 };
+    } else {
+      state.boardMove = null;
+      if (tile.kind === "icon" && tile.icon === state.boardGoodIcon) {
+        state.stage = "board-landing";
+        state.boardLandingUntil = Date.now() + BOARD_LANDING_MS;
+      } else if (move.kind === "forward" && tile.kind === "extra") {
+        state.stage = "board-extra";
+      } else {
+        if (move.kind === "forward" && tile.kind === "skip") state.boardSkips[player] = true;
+        state.stage = "miss";
+      }
+    }
+  }
+  save();
+  render(state.stage === "card" || state.stage === "luck");
+}
+
+function scheduleBoardStep() {
+  if (boardTimer) clearTimeout(boardTimer);
+  if (state?.stage === "board-rolling") {
+    boardTimer = setTimeout(() => {
+      if (state?.stage !== "board-rolling") return;
+      state.boardRollUntil = null;
+      state.boardResultUntil = Date.now() + BOARD_RESULT_MS;
+      state.stage = "board-result";
+      save();
+      render();
+    }, Math.max(0, state.boardRollUntil - Date.now()));
+  } else if (state?.stage === "board-result") {
+    boardTimer = setTimeout(() => {
+      if (state?.stage !== "board-result") return;
+      state.boardResultUntil = null;
+      state.stage = "moving";
+      save();
+      render();
+    }, Math.max(0, state.boardResultUntil - Date.now()));
+  } else if (state?.stage === "moving") {
+    const delay = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : BOARD_STEP_MS;
+    boardTimer = setTimeout(boardStep, delay);
+  } else if (state?.stage === "board-landing") {
+    boardTimer = setTimeout(() => {
+      if (state?.stage !== "board-landing") return;
+      state.boardLandingUntil = null;
+      drawCard();
+      save();
+      render(true);
+    }, Math.max(0, state.boardLandingUntil - Date.now()));
+  }
+}
+
+function boardCoordinates() {
+  if (boardCoordinateCache) return boardCoordinateCache;
+  const inner = 50, outer = 320, pitch = 12;
+  const lengthAt = r => (r * Math.hypot(r, pitch) + pitch * pitch * Math.log(r + Math.hypot(r, pitch))) / (2 * pitch);
+  const innerLength = lengthAt(inner), outerLength = lengthAt(outer);
+  const outerAngle = (outer - inner) / pitch;
+  boardCoordinateCache = Array.from({ length: BOARD_SIZE }, (_, i) => {
+    const target = outerLength - (outerLength - innerLength) * i / (BOARD_SIZE - 1);
+    let low = inner, high = outer;
+    for (let n = 0; n < 32; n++) {
+      const mid = (low + high) / 2;
+      if (lengthAt(mid) < target) low = mid;
+      else high = mid;
+    }
+    const radius = (low + high) / 2;
+    const angle = (radius - inner) / pitch - outerAngle - 3 * Math.PI / 4;
+    return [350 + radius * Math.sin(angle), 350 + radius * Math.cos(angle)];
+  });
+  return boardCoordinateCache;
+}
+
+function renderDie(value) {
+  const faces = [[], [4], [0, 8], [0, 4, 8], [0, 2, 6, 8], [0, 2, 4, 6, 8], [0, 2, 3, 5, 6, 8]];
+  return `<span class="die" role="img" aria-label="${value} ogen">${Array.from({ length: 9 }, (_, i) =>
+    `<span class="die-pip${faces[value].includes(i) ? " visible" : ""}"></span>`).join("")}</span>`;
+}
+
+function renderBoard() {
+  const labels = { start: "Start", extra: "Extra gooien", back: "Twee terug", skip: "Volgende beurt overslaan" };
+  const symbols = { start: "START", extra: "↻", back: "−2", skip: "⏭" };
+  const active = state.order[state.turn];
+  const positions = Array.from({ length: BOARD_SIZE }, () => []);
+  state.boardPositions.forEach((position, i) => positions[position].push(i));
+  const pawn = i => `<span class="board-pawn${i === active ? " active-pawn" : ""}" style="--seat-color:${state.playerColors[i]}" title="${escapeHtml(state.players[i])}" aria-label="${escapeHtml(state.players[i])}${i === active ? ", aan de beurt" : ""}">${renderIcon(state.playerIcons[i])}<span class="pawn-number">${i + 1}</span>${i === active ? `<span class="pawn-active-mark" aria-hidden="true">★</span>` : ""}</span>`;
+  const groups = positions.map((players, position) => players.length > 1 ?
+    `<div class="board-group${players.includes(active) ? " active-group" : ""}" aria-label="Spelers samen op vak ${position}"><strong>Vak ${position}</strong><div class="board-group-players">${[...players].sort((a, b) => (b === active) - (a === active)).map(i => `<span class="board-group-player">${pawn(i)}<span>${escapeHtml(state.players[i])}</span></span>`).join("")}</div></div>` : "").join("");
+  const coordinates = boardCoordinates();
+  const points = coordinates.map(([y, x]) => [x, y]);
+  const route = points.map(([x, y], i) => `${i ? "L" : "M"}${x} ${y}`).join(" ");
+  const arrows = points.slice(0, -1).map(([x, y], i) => {
+    const [nx, ny] = points[i + 1], distance = Math.hypot(nx - x, ny - y);
+    const dx = (nx - x) / distance, dy = (ny - y) / distance;
+    const mx = (x + nx) / 2, my = (y + ny) / 2;
+    return `<path d="M${mx - dx * 10} ${my - dy * 10} L${mx + dx * 10} ${my + dy * 10}" marker-end="url(#route-arrow)"/>`;
+  }).join("");
+  const cells = coordinates.map(([y, x], position) => {
+    const tile = boardTile(position);
+    const label = tile.kind === "icon" ? ICONS.find(item => item[0] === tile.icon)[1] : labels[tile.kind];
+    const players = positions[position];
+    const marker = players.length === 1 ? `<span class="board-single-pawn">${pawn(players[0])}</span>` :
+      players.length > 1 ? `<span class="board-group-marker" aria-label="${players.length} spelers op vak ${position}">${players.length}×</span>` : "";
+    const isGood = tile.kind === "icon" && tile.icon === state.boardGoodIcon;
+    return `<div class="board-cell board-${tile.kind}${isGood ? " board-good" : ""}${position === BOARD_SIZE - 1 ? " board-end" : ""}${players.includes(active) ? " board-active" : ""}" data-pawns="${players.length}" style="left:${x / 7}%;top:${y / 7}%" aria-label="Vak ${position}: ${escapeHtml(label)}${isGood ? ", kaart" : ""}${position === BOARD_SIZE - 1 ? ", daarna terug naar start" : ""}"><span class="board-number">${position}</span><span class="board-symbol">${tile.kind === "icon" ? renderIcon(tile.icon) : symbols[tile.kind]}</span>${marker}${position === BOARD_SIZE - 1 ? `<span class="board-end-label">↶ 0</span>` : ""}</div>`;
+  }).join("");
+  const dice = state.boardDice ? `${state.boardDice.map(renderDie).join("")}<strong class="dice-total">Samen ${state.boardDice[0] + state.boardDice[1]}</strong>` : "Nog niet gegooid";
+  const rolling = state.stage === "board-rolling";
+  const showingResult = rolling || state.stage === "board-result";
+  const rollOverlay = showingResult ? `<div class="dice-roll-overlay${rolling ? " rolling" : ""}" aria-hidden="true" style="--roll-duration:${rolling ? Math.max(0, state.boardRollUntil - Date.now()) : 0}ms"><div class="rolling-die first">${renderDie(state.boardDice[0])}</div><div class="rolling-die second">${renderDie(state.boardDice[1])}</div></div>` : "";
+  const status = rolling ? "De dobbelstenen rollen…" : state.stage === "board-result" ? `Gegooid: ${state.boardDice[0]} en ${state.boardDice[1]}.` : state.stage === "moving" ? "De pion beweegt over het bord…" : state.stage === "board-landing" ? "Raak! Kijk waar de pion is geland." : "";
+  return `<section class="panel board-panel${groups ? " has-board-groups" : ""}" aria-label="Spelbord" tabindex="-1"><div class="board-heading"><h3>Het pakjesbord</h3><span class="board-target" aria-label="Kaart bij ${escapeHtml(ICONS.find(icon => icon[0] === state.boardGoodIcon)[1])}">Kaart bij ${renderIcon(state.boardGoodIcon)}</span><div class="board-dice${showingResult ? " is-rolling" : ""}" aria-live="polite">${dice}</div><p class="board-status" role="status">${status}</p></div>${groups ? `<div class="board-groups" aria-label="Spelers op hetzelfde vak">${groups}</div>` : ""}<div class="board-scroll"><div class="board-playfield"><div class="board-grid"><svg class="board-route" viewBox="0 0 700 700" preserveAspectRatio="none" aria-hidden="true"><defs><marker id="route-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="16" markerHeight="16" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#5a2c25"/></marker></defs><path class="route-track" d="${route}"/><g class="route-arrows">${arrows}</g></svg>${cells}</div>${rollOverlay}</div></div><div class="board-return"><span>START 0</span><span aria-hidden="true">↶</span><span>EIND 48 → terug naar START 0</span></div><div class="pawn-legend">${state.players.map((name, i) => `<span><span class="board-pawn" style="--seat-color:${state.playerColors[i]}">${renderIcon(state.playerIcons[i])}<span class="pawn-number">${i + 1}</span></span> ${escapeHtml(name)}</span>`).join("")}</div></section>`;
 }
 
 function spin() {
@@ -599,7 +960,7 @@ function scheduleSpinEnd() {
     spinTimer = setTimeout(() => {
       state.focusUntil = null;
       save();
-      render();
+      document.querySelector(".table-scene")?.classList.remove("wheel-focused");
     }, remaining);
   }
 }
@@ -654,9 +1015,23 @@ function revealNumber() {
 function cardContent() {
   switch (state.stage) {
     case "ready":
-      return `<span class="label card-kicker">De beurt is aan</span><h2>${escapeHtml(state.players[state.order[state.turn]])}</h2><p>Draai aan het rad. Landt het gekozen raak-icoon bij de wijzer, dan pakt de groep samen een kaart. Bij pech is de volgende speler aan de beurt.</p><div class="actions"><button class="button" data-action="spin">Draai aan het rad</button></div>`;
+      return state.mode === "board" ?
+        `<span class="label card-kicker">De beurt is aan</span><h2>${escapeHtml(state.players[state.order[state.turn]])}</h2><p>Gooi twee dobbelstenen en verplaats je pion. Alleen landen op het gekozen icoon levert een kaart op.</p><div class="actions"><button class="button" data-action="roll">Gooi de dobbelstenen</button></div>` :
+        `<span class="label card-kicker">De beurt is aan</span><h2>${escapeHtml(state.players[state.order[state.turn]])}</h2><p>Draai aan het rad. Landt het gekozen raak-icoon bij de wijzer, dan pakt de groep samen een kaart. Bij pech is de volgende speler aan de beurt.</p><div class="actions"><button class="button" data-action="spin">Draai aan het rad</button></div>`;
     case "miss":
-      return `<span class="label card-kicker">Deze keer geen kaart</span><h2>Helaas, pech!</h2><p>Geen cadeaunummer deze beurt. De volgende speler mag draaien.</p><div class="actions"><button class="button" data-action="next">Volgende speler →</button></div>`;
+      return state.mode === "board" ?
+        `<span class="label card-kicker">Vak ${state.boardPositions[state.order[state.turn]]}</span><h2>Geen kaart deze beurt</h2><p>${state.boardSkips[state.order[state.turn]] ? "Je slaat je eerstvolgende reguliere beurt over. " : ""}Geen cadeaunummer; de volgende speler is aan de beurt.</p><div class="actions"><button class="button" data-action="next">Volgende speler →</button></div>` :
+        `<span class="label card-kicker">Deze keer geen kaart</span><h2>Helaas, pech!</h2><p>Geen cadeaunummer deze beurt. De volgende speler mag draaien.</p><div class="actions"><button class="button" data-action="next">Volgende speler →</button></div>`;
+    case "moving":
+      return `<span class="label card-kicker">De pion beweegt</span><h2>${state.boardMove.kind === "back" ? "Twee vakken terug" : "Op weg!"}</h2><p>De pion gaat stap voor stap naar het eindvak. Even geduld…</p>`;
+    case "board-rolling":
+    case "board-result":
+    case "board-landing":
+      return "";
+    case "board-extra":
+      return `<span class="label card-kicker">Bijzonder vak</span><h2>Extra gooien!</h2><p>Dezelfde speler mag opnieuw gooien, binnen dezelfde beurt.</p><div class="actions"><button class="button" data-action="extra-roll">Verder met extra worp →</button></div>`;
+    case "board-skip":
+      return `<span class="label card-kicker">Beurt overslaan</span><h2>${escapeHtml(state.players[state.order[state.turn]])} slaat deze beurt over</h2><p>Het overslaan is nu gebruikt. De speler doet de volgende ronde weer mee.</p><div class="actions"><button class="button" data-action="next">Volgende speler →</button></div>`;
     case "chance":
       return `<span class="label card-kicker">Het rad zegt</span><h2>Een kanskaart!</h2><p>Pak een raadsel, quizvraag, opdracht of gelukskaart.</p><div class="actions"><button class="button" data-action="draw">Bekijk de kaart →</button></div>`;
     case "spinning":
@@ -688,7 +1063,7 @@ function cardContent() {
 }
 
 function currentSeatAction() {
-  if (state.stage === "ready") return ["spin", "Draai"];
+  if (state.stage === "ready") return state.mode === "board" ? ["roll", "Gooi"] : ["spin", "Draai"];
   return null;
 }
 
@@ -701,13 +1076,17 @@ function renderGameSeats() {
     const playerColor = state.playerColors[playerIndex] || COLORS[playerIndex % COLORS.length];
     const action = isActive ? currentSeatAction() : null;
       const role = action ? "button" : "section";
-      return `<${role} class="game-seat seat-${SEAT_AREAS[seatIndex]}${isActive ? " current-seat" : ""}" style="--seat-color:${playerColor};grid-area:${SEAT_AREAS[seatIndex]}" ${action ? `type="button" data-action="${action[0]}"` : ""} aria-label="${isActive ? "Aan de beurt: " : "Speler: "}${escapeHtml(state.players[playerIndex])}${action ? ". Tik om het rad te draaien." : ""}"><span class="avatar">${renderIcon(playerIcon)}</span><span class="seat-name">${escapeHtml(state.players[playerIndex])}</span>${action ? `<span class="seat-hint">${action[1]} · tik om te draaien ↻</span>` : ""}</${role}>`;
+      return `<${role} class="game-seat seat-${SEAT_AREAS[seatIndex]}${isActive ? " current-seat" : ""}" style="--seat-color:${playerColor};grid-area:${SEAT_AREAS[seatIndex]}" ${action ? `type="button" data-action="${action[0]}"` : ""} aria-label="${isActive ? "Aan de beurt: " : "Speler: "}${escapeHtml(state.players[playerIndex])}${action ? state.mode === "board" ? ". Tik om te gooien." : ". Tik om het rad te draaien." : ""}"><span class="avatar">${renderIcon(playerIcon)}</span><span class="seat-name">${escapeHtml(state.players[playerIndex])}</span>${state.mode === "board" && state.boardSkips[playerIndex] ? `<span class="seat-hint">Volgende beurt overslaan</span>` : ""}${action ? `<span class="seat-hint">${action[1]} · tik hier</span>` : ""}</${role}>`;
   }).join("");
 }
 
-function render(focusCard = false) {
+function render(focusCard = false, focusBoard = false) {
   if (!state) return renderSetup();
+  managementUnlocked = false;
   resetButton.classList.remove("hidden");
+  compactResetButton.classList.remove("hidden");
+  resetButton.disabled = BOARD_BUSY_STAGES.includes(state.stage);
+  compactResetButton.disabled = BOARD_BUSY_STAGES.includes(state.stage);
   const player = state.players[state.order[state.turn]];
   const progress = (state.total - state.remaining.length) / state.total * 100;
   const step = 360 / state.odds;
@@ -723,12 +1102,12 @@ function render(focusCard = false) {
     const left = 50 + 36 * Math.sin(radians), top = 50 - 36 * Math.cos(radians);
     return `<span class="wheel-icon${i === 0 ? " winning-icon" : ""}" data-icon="${iconId}" style="left:${left}%;top:${top}%;transform:translate(-50%,-50%) rotate(${-startAngle}deg);transition-duration:${Math.max(0, remainingSpin)}ms" aria-hidden="true">${renderIcon(iconId)}</span>`;
   }).join("");
-  app.innerHTML = `<div class="game-header"><div><span class="label card-kicker">Ronde ${state.round}</span><h2>${state.stage === "finished" ? "Spel afgelopen" : `${escapeHtml(player)} is aan de beurt`}</h2><p>${state.remaining.length} van ${state.total} cadeaunummers over</p></div><button id="odds-button" class="badge odds-button" type="button" aria-haspopup="dialog" ${state.stage !== "ready" ? "disabled" : ""}>Kans: 1 op ${state.odds} <span aria-hidden="true">✎</span></button></div>
-    <div class="table-scene${state.stage === "spinning" ? " is-spinning" : ""}${wheelFocused ? " wheel-focused" : ""}">
+  app.innerHTML = `<div class="game-header"><div><span class="label card-kicker">Ronde ${state.round}</span><h2>${state.stage === "finished" ? "Spel afgelopen" : `${escapeHtml(player)} is aan de beurt`}</h2><p>${state.remaining.length} van ${state.total} cadeaunummers over</p></div>${state.mode === "board" ? `<span class="badge">Bordspel</span>` : `<button id="odds-button" class="badge odds-button" type="button" aria-haspopup="dialog" ${state.stage === "spinning" ? "disabled" : ""}>Kans: 1 op ${state.odds} <span aria-hidden="true">✎</span></button>`}</div>
+    <div class="table-scene${state.stage === "spinning" ? " is-spinning" : ""}${wheelFocused ? " wheel-focused" : ""}${state.mode === "board" ? " board-scene" : ""}${state.mode === "board" && BOARD_BUSY_STAGES.includes(state.stage) ? " board-focused" : ""}">
       ${renderGameSeats()}
       <section class="table-center" aria-label="Speltafel">
-        <div class="game-grid">
-          <section class="panel wheel-panel" aria-label="Kansrad"><h3>Het kansrad</h3><div class="wheel-wrap"><div class="wheel-pointer">▼</div><div class="wheel" style="background:conic-gradient(from 0deg, ${colors}, #ead9b9 360deg);transform:rotate(${startAngle}deg);transition-duration:${state.stage === "spinning" ? Math.max(0, remainingSpin) : 0}ms">${segments}<div class="wheel-center" aria-hidden="true">✦</div></div></div><div class="legend"><span>${renderIcon(state.goodIcon)} = raak · kaart</span><span>Andere iconen = pech</span></div><p class="hint wheel-hint">Er is precies één raak icoon op ${state.odds} gelijke vakken.</p></section>
+        <div class="game-grid${state.mode === "board" ? " board-game-grid" : ""}">
+          ${state.mode === "board" ? renderBoard() : `<section class="panel wheel-panel" aria-label="Kansrad"><h3>Het kansrad</h3><div class="wheel-wrap"><div class="wheel-pointer">▼</div><div class="wheel" style="background:conic-gradient(from 0deg, ${colors}, #ead9b9 360deg);transform:rotate(${startAngle}deg);transition-duration:${state.stage === "spinning" ? Math.max(0, remainingSpin) : 0}ms">${segments}<div class="wheel-center" aria-hidden="true">✦</div></div></div><div class="legend"><span>${renderIcon(state.goodIcon)} = raak · kaart</span><span>Andere iconen = pech</span></div><p class="hint wheel-hint">Er is precies één raak icoon op ${state.odds} gelijke vakken.</p></section>`}
           <section id="challenge-card" class="panel card-panel" tabindex="-1" aria-live="polite">${cardContent()}</section>
         </div>
         <div class="meta"><strong>Voortgang</strong><div class="progress" role="progressbar" aria-label="Uitgedeelde cadeaunummers" aria-valuemin="0" aria-valuemax="${state.total}" aria-valuenow="${state.total - state.remaining.length}"><span style="width:${progress}%"></span></div><p>Iedereen komt één keer per ronde aan de beurt. De volgorde wordt per ronde geloot.</p></div>
@@ -736,8 +1115,9 @@ function render(focusCard = false) {
     </div>
     <dialog id="odds-dialog"><form method="dialog"><h2>Pas de kans aan</h2><label for="odds">Kans op een kaart</label><select id="odds">${oddsOptions(state.odds)}</select><p class="hint">De radverdeling verandert mee: één van de ${state.odds} vakken geeft een kaart.</p><div class="actions"><button id="save-odds" class="button" type="button">Opslaan</button><button class="button secondary" type="submit">Annuleren</button></div></form></dialog>${cardBankDialog()}`;
   attachCardBankDialog();
-  document.getElementById("odds-button").addEventListener("click", () => document.getElementById("odds-dialog").showModal());
+  document.getElementById("odds-button")?.addEventListener("click", () => document.getElementById("odds-dialog").showModal());
   document.getElementById("save-odds").addEventListener("click", () => {
+    if (!state || state.stage === "spinning") return;
     state.odds = Number(document.getElementById("odds").value);
     save();
     render();
@@ -751,28 +1131,42 @@ function render(focusCard = false) {
     }));
   }
   scheduleSpinEnd();
+  scheduleBoardStep();
   if (focusCard) requestAnimationFrame(() => document.getElementById("challenge-card")?.focus({ preventScroll: false }));
+  if (focusBoard) requestAnimationFrame(() => document.querySelector(".board-panel")?.focus({ preventScroll: false }));
 }
 
 function reset() {
   if (!confirm("Een nieuw spel starten? De huidige spelstand wordt gewist.")) return;
-  state = null;
-  setupDraft = null;
+  openPinDialog("reset");
+}
+
+function finishReset() {
+  if (spinTimer) clearTimeout(spinTimer);
+  if (boardTimer) clearTimeout(boardTimer);
+  spinTimer = null;
   try {
     localStorage.removeItem(STORAGE_KEY);
     storageBlocked = false;
-    warning.classList.add("hidden");
   } catch {
-    showStorageWarning("De oude spelstand kon niet worden verwijderd. Controleer de opslaginstellingen van je browser.");
+    showStorageWarning("De oude spelstand kon niet worden verwijderd; het huidige spel blijft behouden. Controleer de browseropslag.");
+    return;
   }
+  state = null;
+  setupDraft = null;
+  newGameAuthorized = true;
+  if (!cardBankError) warning.classList.add("hidden");
   renderSetup();
 }
 
 app.addEventListener("click", event => {
   const button = event.target.closest("[data-action]");
   if (!button || !state) return;
+  if (BOARD_BUSY_STAGES.includes(state.stage) || state.stage === "spinning") return;
   switch (button.dataset.action) {
     case "spin": spin(); break;
+    case "roll": rollDice(); break;
+    case "extra-roll": if (state.stage === "board-extra") state.stage = "ready"; break;
     case "next": nextTurn(); break;
     case "draw": drawCard(); break;
     case "luck": {
@@ -792,9 +1186,10 @@ app.addEventListener("click", event => {
     default: return;
   }
   save();
-  render();
+  render(false, button.dataset.action === "roll" && state.stage === "board-rolling");
 });
 resetButton.addEventListener("click", reset);
+compactResetButton.addEventListener("click", reset);
 
 try {
   loadCardBank();
@@ -803,14 +1198,21 @@ try {
     const parsed = JSON.parse(saved);
     if (!validState(parsed)) throw new Error("Invalid saved game");
     state = migrateState(parsed);
-    state.deck = state.deck.filter(id => allCards().includes(id));
-    state.retryHistory = state.retryHistory.filter(id => allCards().includes(id));
+    const available = new Set(allCards());
+    state.deck = state.deck.filter(id => available.has(id));
+    state.retryHistory = state.retryHistory.filter(id => available.has(id));
+    if ((state.cardCatalogVersion || 0) < CARD_CATALOG_VERSION) {
+      const additions = NEW_QUIZ_CARDS.filter(id => available.has(id) && !state.deck.includes(id) && state.card !== id);
+      state.deck = shuffle(state.deck.concat(additions));
+      state.cardCatalogVersion = CARD_CATALOG_VERSION;
+      if (!storageBlocked) save();
+    }
   }
 } catch {
   storageBlocked = true;
   showStorageWarning("De opgeslagen spelstand kon niet worden gelezen. Start alleen een nieuw spel als je deze stand wilt vervangen; controleer anders de browseropslag.");
 }
-render();
+render(false, BOARD_BUSY_STAGES.includes(state?.stage));
 
 function migrateState(saved) {
   const players = saved.players;
@@ -840,6 +1242,7 @@ function migrateState(saved) {
   const icons = new Set(ICONS.map(([id]) => id));
   return {
     ...saved,
+    mode: saved.mode || "wheel",
     playerIcons,
     playerColors,
     seats,
